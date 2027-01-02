@@ -24,7 +24,9 @@
 //! ```
 //! The direct path, only to a helper that set that flag:
 //! ```text
-//!   memory { "XHDM", u32 RAM bytes low, high, u32 slots, u32 slot bytes } + the RAM memfd and the table memfd
+//!   memory { "XHDM", u32 RAM bytes low, high, u32 slots, u32 slot bytes } + RAM memfd and table memfd
+//!          (or, after helper-advertised PANEL_CHUNKED_RAM, the table memfd only)
+//!   chunks { "XHDC", u32 first chunk, u32 count, u32 chunk bytes, 0 } + up to four DMA-BUFs
 //!   frame  { "XHDS", u32 slot, u32 seq low, u32 seq high, u32 sent } the frame described in that slot of the table;
 //!          sent: the low 32 bits of CLOCK_MONOTONIC in us at the send (the helper logs its delay to the first read)
 //!   done   { "XHDA", u32 seq low, u32 seq high, u32 flags, 0 }  (helper -> xnuhost) every frame up to seq is in the
@@ -40,7 +42,7 @@ use xh_core::bytes::le;
 
 use oneios_display::sys::{self as dsys, Errno, Map};
 use oneios_display::xhd::{
-    Kind, Message, Seg, Slot, DONE_FAILED, OPTION_PRESENT_AHB, OPTION_SERIAL_POST, PANEL_DIRECT,
+    Kind, Message, Seg, Slot, DONE_FAILED, OPTION_PRESENT_AHB, OPTION_SERIAL_POST, PANEL_CHUNKED_RAM, PANEL_DIRECT,
 };
 use xh_core::{loge, logi, pixels};
 
@@ -176,10 +178,13 @@ struct Client {
     fd: Option<OwnedFd>,
     gen: u64,
     direct: bool,
+    chunked_ram: bool,
     memory: bool,
     ram_fd: RawFd,
     ram_phys: u64,
     ram_size: u64,
+    ram_chunks: Vec<RawFd>,
+    ram_chunk_bytes: u32,
     table: Option<Table>,
     out: Vec<Outstanding>,
     stats: Stats,
@@ -896,7 +901,9 @@ impl Client {
     /// The RAM and the table go to a direct helper once the RAM is known (set_ram).
     fn send_memory(&mut self, fd: BorrowedFd<'_>, direct_enabled: bool) {
         let Some(table) = self.table.as_ref() else { return };
-        if !self.direct || self.memory || self.ram_fd < 0 || !direct_enabled {
+        if !self.direct || self.memory || !direct_enabled || (self.ram_fd < 0 && self.ram_chunks.is_empty())
+            || (!self.ram_chunks.is_empty() && !self.chunked_ram)
+        {
             return;
         }
         let m = Message::new(
@@ -906,17 +913,37 @@ impl Client {
             DIRECT_SLOTS,
             DIRECT_SLOT_BYTES as u32,
         );
-        // SAFETY: the RAM memfd lives for the process's life (mem.rs).
-        let ram = unsafe { BorrowedFd::borrow_raw(self.ram_fd) };
-        if let Err(e) = m.send(fd, &[ram, table.fd.as_fd()], 0) {
-            loge!("display: guest RAM could not be handed to the helper: {}", e);
-            return;
+        if self.ram_chunks.is_empty() {
+            // SAFETY: the RAM memfd lives for the process's life (mem.rs).
+            let ram = unsafe { BorrowedFd::borrow_raw(self.ram_fd) };
+            if let Err(e) = m.send(fd, &[ram, table.fd.as_fd()], 0) {
+                loge!("display: guest RAM could not be handed to the helper: {}", e);
+                return;
+            }
+        } else {
+            // New helpers accept the table alone in XHDM, followed by XHDC packets of at most MAX_FDS RAM chunks.
+            // Older helpers require exactly two XHDM descriptors, so they safely refuse direct mode and keep the
+            // established xnuhost CPU-copy path.
+            if let Err(e) = m.send(fd, &[table.fd.as_fd()], 0) {
+                loge!("display: chunked guest RAM table could not be handed to the helper: {}", e);
+                return;
+            }
+            for (batch, group) in self.ram_chunks.chunks(dsys::MAX_FDS).enumerate() {
+                let start = batch * dsys::MAX_FDS;
+                let chunks = Message::new(Kind::MemoryChunks, start as u32, group.len() as u32, self.ram_chunk_bytes, 0);
+                let descriptors: Vec<BorrowedFd<'_>> = group.iter().map(|&raw| {
+                    // SAFETY: mem::chunk_fds() returns process-lifetime dma-buf descriptors.
+                    unsafe { BorrowedFd::borrow_raw(raw) }
+                }).collect();
+                if let Err(e) = chunks.send(fd, &descriptors, 0) {
+                    loge!("display: guest RAM DMA-BUF batch {} could not be handed to the helper: {}", batch, e);
+                    return;
+                }
+            }
         }
         self.memory = true;
-        logi!(
-            "display: the helper copies the guest's frames directly (guest RAM shared read-only, {} MiB)",
-            self.ram_size >> 20
-        );
+        logi!("display: direct guest RAM hand-off sent ({} MiB, {} DMA-BUF chunks)",
+            self.ram_size >> 20, self.ram_chunks.len());
     }
 
     /// The helper is gone (or replaced): its socket closed, a new generation.
@@ -924,6 +951,7 @@ impl Client {
         self.fd = None;
         self.gen += 1;
         self.direct = false;
+        self.chunked_ram = false;
         self.memory = false;
     }
 }
@@ -934,7 +962,7 @@ pub fn set_ram(fd: RawFd, phys: u64, size: u64) {
     if d.drm.is_some() && d.drm_gpu_blit {
         // The DRM GPU worker needs the same process-lifetime RAM fd as the renderer, not the helper's slot table.
         let mut c = client(d);
-        (c.ram_fd, c.ram_phys, c.ram_size) = (fd, phys, size);
+        (c.ram_fd, c.ram_phys, c.ram_size, c.ram_chunks, c.ram_chunk_bytes) = (fd, phys, size, Vec::new(), 0);
         return;
     }
     if d.backend != DisplayBackend::Shm || !d.direct_enabled {
@@ -951,11 +979,56 @@ pub fn set_ram(fd: RawFd, phys: u64, size: u64) {
         }
     };
     let mut c = client(d);
-    (c.ram_fd, c.ram_phys, c.ram_size, c.table) = (fd, phys, size, Some(table));
+    (c.ram_fd, c.ram_phys, c.ram_size, c.ram_chunks, c.ram_chunk_bytes, c.table) =
+        (fd, phys, size, Vec::new(), 0, Some(table));
     if let Some(fd) = c.fd.as_ref().map(|f| f.as_raw_fd()) {
         // SAFETY: the client's descriptor, held by `c`.
         c.send_memory(unsafe { BorrowedFd::borrow_raw(fd) }, d.direct_enabled);
     }
+}
+
+/// Direct frames from ram-heap guest RAM: one XHDM table packet and sequential XHDC DMA-BUF batches.
+/// `phys` is the guest physical address corresponding to file offset zero (mem::Mem::fd_phys, including HEAD_ROOM).
+pub fn set_ram_chunks(chunks: &[RawFd], chunk_bytes: u32, phys: u64, size: u64) {
+    let Some(d) = DISPLAY.get() else { return };
+    if d.drm.is_some() || d.backend != DisplayBackend::Shm || !d.direct_enabled {
+        return;
+    }
+    if chunks.is_empty() || chunk_bytes == 0 || chunks.len() > 1024 || chunks.iter().any(|fd| *fd < 0) {
+        loge!("display: invalid chunked RAM layout ({} chunks, {} bytes per chunk)", chunks.len(), chunk_bytes);
+        return;
+    }
+    if phys.checked_add(size).is_none() {
+        loge!("display: chunked guest RAM physical range overflows");
+        return;
+    }
+    let needed = size.div_ceil(u64::from(chunk_bytes));
+    if needed != chunks.len() as u64 {
+        loge!("display: {} DMA-BUF chunks do not cover {} MiB of RAM", chunks.len(), size >> 20);
+        return;
+    }
+    let bytes = DIRECT_SLOTS as usize * DIRECT_SLOT_BYTES;
+    let table = dsys::memfd("xnuhost-frames", bytes)
+        .and_then(|t| Map::new(t.as_fd(), bytes, true).map(|map| Table { fd: t, map }));
+    let table = match table {
+        Ok(t) => t,
+        Err(e) => { loge!("display: no table for chunked direct frames: {}", e); return; }
+    };
+    let mut c = client(d);
+    (c.ram_fd, c.ram_phys, c.ram_size, c.ram_chunks, c.ram_chunk_bytes, c.table) =
+        (-1, phys, size, chunks.to_vec(), chunk_bytes, Some(table));
+    if let Some(fd) = c.fd.as_ref().map(|f| f.as_raw_fd()) {
+        // SAFETY: the active client's socket is held by `c`.
+        c.send_memory(unsafe { BorrowedFd::borrow_raw(fd) }, d.direct_enabled);
+    }
+}
+
+/// Translate a guest physical frame address into the DMA-BUF file offset used by XHDM/XHDC.
+/// The base must be fd_phys, the start of the chunked file including HEAD_ROOM, not Mem::phys.
+fn direct_ram_offset(ram_phys: u64, ram_size: u64, pa: u64, len: u64) -> Option<u64> {
+    if len == 0 || len > ram_size { return None; }
+    let offset = pa.checked_sub(ram_phys)?;
+    (offset <= ram_size - len).then_some(offset)
 }
 
 /// Whether a helper that copies frames from guest RAM itself is connected and has the RAM.
@@ -1052,10 +1125,9 @@ fn post_locked(
     let mut last: Option<Seg> = None;
     for e in entries {
         let (pa, len) = (e.addr, e.length as u64);
-        if pa < ram_phys || len > ram_size || pa - ram_phys > ram_size - len {
+        let Some(at) = direct_ram_offset(ram_phys, ram_size, pa, len) else {
             return (false, false); // not RAM: the copy here instead
-        }
-        let at = pa - ram_phys;
+        };
         if let Some(l) = last.as_mut().filter(|l| l.offset + l.length == at) {
             l.length += len;
             segs[(count - 1) * Seg::BYTES..count * Seg::BYTES].copy_from_slice(&l.encode());
@@ -1147,6 +1219,7 @@ fn reader_main(fd: OwnedFd, gen: u64) {
                         let mut c = client(d);
                         if gen == c.gen && !c.direct {
                             c.direct = true;
+                            c.chunked_ram = m.d & PANEL_CHUNKED_RAM != 0;
                             c.send_memory(fd.as_fd(), d.direct_enabled);
                         }
                     }
@@ -1253,6 +1326,7 @@ fn helper_attach(d: &Display, fd: OwnedFd, flags: u32) {
         c.gen += 1;
         d.headless.store(false, Ordering::Release);
         c.direct = d.direct_enabled && flags & PANEL_DIRECT != 0;
+        c.chunked_ram = flags & PANEL_CHUNKED_RAM != 0;
         c.memory = false;
         let raw = c.fd.as_ref().unwrap().as_raw_fd();
         // SAFETY: the client's descriptor, held by `c`.
@@ -1262,7 +1336,7 @@ fn helper_attach(d: &Display, fd: OwnedFd, flags: u32) {
         if started.is_none() {
             c.direct = false; // nobody would read its answers
         }
-        c.direct
+        c.direct && c.memory
     };
     done.answer();
     logi!("display: a helper connected{}", if direct { " (it copies frames directly)" } else { "" });
@@ -7165,10 +7239,13 @@ pub fn init(c: &Config) -> Result<(u32, u32, u32), Failed> {
             fd: None,
             gen: 0,
             direct: false,
+            chunked_ram: false,
             memory: false,
             ram_fd: -1,
             ram_phys: 0,
             ram_size: 0,
+            ram_chunks: Vec::new(),
+            ram_chunk_bytes: 0,
             table: None,
             out: Vec::with_capacity(OUTSTANDING),
             stats: Stats::default(),

@@ -31,6 +31,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #include "pipe/p_screen.h"
 #include "pipe/p_context.h"
@@ -190,6 +191,16 @@ static struct ngl_surf *surfs;
 static unsigned nsurfs, rounds, nwritten;
 static struct ngl_surf_stats stats;
 
+static uint64_t
+surf_now_ns(void)
+{
+	struct timespec ts;
+	if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) {
+		return 0;
+	}
+	return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
+}
+
 #define SURF_KEEP_ROUNDS 600    /* an unreferenced surface not bound for this many flushes is let go */
 #define SURF_MAX 128
 
@@ -277,8 +288,13 @@ surf_write_back(struct ngl_surf *e)
 		uint8_t *dst = IOSurfaceGetBaseAddress(e->surface);
 		size_t row = IOSurfaceGetBytesPerRow(e->surface), bytes = (size_t)e->w * e->texel;
 		if (dst != NULL) {
-			for (uint32_t y = 0; y < e->h; y++) {
-				memcpy(dst + (size_t)(e->invert ? e->h - 1 - y : y) * row, src + (size_t)y * t->stride, bytes);
+			/* Most 20F66 BGRA drawables are tightly packed: one memcpy avoids a per-row call/branch on every frame. */
+			if (!e->invert && row == bytes && (size_t)t->stride == bytes) {
+				memcpy(dst, src, bytes * e->h);
+			} else {
+				for (uint32_t y = 0; y < e->h; y++) {
+					memcpy(dst + (size_t)(e->invert ? e->h - 1 - y : y) * row, src + (size_t)y * t->stride, bytes);
+				}
 			}
 			ok = true;
 			stats.write_backs++;
@@ -416,6 +432,7 @@ ngl_surf_write_back(void)
 	if (__atomic_load_n(&nwritten, __ATOMIC_RELAXED) == 0) {
 		return 0;
 	}
+	uint64_t started_ns = surf_now_ns();
 	if (ngl_cur != NULL) {
 		ngl_ctx_flush(ngl_cur->ctx);
 	}
@@ -435,6 +452,13 @@ ngl_surf_write_back(void)
 	}
 	nwritten = 0;
 	surf_evict();
+	uint64_t ended_ns = surf_now_ns();
+	uint64_t elapsed_ns = started_ns != 0 && ended_ns >= started_ns ? ended_ns - started_ns : 0;
+	stats.write_back_batches++;
+	stats.write_back_ns_total += elapsed_ns;
+	if (elapsed_ns > stats.write_back_ns_max) {
+		stats.write_back_ns_max = elapsed_ns;
+	}
 	pthread_mutex_unlock(&surf_lock);
 	return n;
 }

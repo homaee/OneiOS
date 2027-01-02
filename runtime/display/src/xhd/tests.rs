@@ -651,8 +651,9 @@ fn serve(path: PathBuf, delay_ms: u64, width: u32, height: u32, mode: Serve) {
 #[test]
 fn test_panel_report() {
     let (a, b) = sys::seqpacket_pair().unwrap();
-    assert_eq!(send_panel(a.as_fd(), 1440, 3120, 120, PANEL_DIRECT), Ok(()));
-    assert_eq!(recv_message(b.as_fd()), Message::new(Kind::Panel, 1440, 3120, 120, 1));
+    let flags = PANEL_DIRECT | PANEL_CHUNKED_RAM;
+    assert_eq!(send_panel(a.as_fd(), 1440, 3120, 120, flags), Ok(()));
+    assert_eq!(recv_message(b.as_fd()), Message::new(Kind::Panel, 1440, 3120, 120, flags));
 }
 
 /// The first post waits for SESSION/ready (2026-11-15: the layer covers the OneOS boot screen, and the frames before
@@ -1573,4 +1574,63 @@ fn test_present_release_timeout_never_locks_compositor_owned_slot() {
     assert_eq!(s.locks, 3);
     assert_eq!(s.buffers, before);
     assert_eq!(window.posted().len(), 1);
+}
+
+
+#[test]
+fn test_direct_chunked_ram() {
+    const PAGE: usize = 4096;
+    let first = memfd("test-ram-chunk-0", PAGE).unwrap();
+    let second = memfd("test-ram-chunk-1", PAGE).unwrap();
+    let table_fd = memfd("test-chunk-table", SLOTS * SLOT).unwrap();
+    let mut first_map = Map::new(first.as_fd(), PAGE, true).unwrap();
+    let mut second_map = Map::new(second.as_fd(), PAGE, true).unwrap();
+    first_map.bytes_mut().fill(0x31);
+    second_map.bytes_mut().fill(0x72);
+
+    let mut table = Map::new(table_fd.as_fd(), SLOTS * SLOT, true).unwrap();
+    let slot = Slot {
+        seq: 1, offset: 0, stride: PAGE as u32, width: 1, height: 2, nsegs: 1,
+        x: 0, y: 0, w: 1, h: 2, format: 1,
+    };
+    table.bytes_mut()[..Slot::BYTES].copy_from_slice(&slot.encode());
+    table.bytes_mut()[Slot::BYTES..Slot::BYTES + Seg::BYTES]
+        .copy_from_slice(&Seg { offset: 0, length: (PAGE * 2) as u64 }.encode());
+
+    let (host, helper) = sys::seqpacket_pair().unwrap();
+    let mut d = Direct::new();
+    let mut damage = Rect::EMPTY;
+    Message::new(Kind::Memory, (PAGE * 2) as u32, 0, SLOTS as u32, SLOT as u32)
+        .send(host.as_fd(), &[table_fd.as_fd()], 0).unwrap();
+    Message::new(Kind::MemoryChunks, 0, 2, PAGE as u32, 0)
+        .send(host.as_fd(), &[first.as_fd(), second.as_fd()], 0).unwrap();
+    Message::new(Kind::Frame, 0, 1, 0, 0).send(host.as_fd(), &[], 0).unwrap();
+
+    assert!(drain_direct(helper.as_fd(), W, H, &mut damage, Some(&mut d)));
+    assert!(d.is_mapped());
+    assert_eq!(d.ram_size(), (PAGE * 2) as u64);
+    assert_eq!(d.pending, Some(PendingFrame { slot: 0, seq: 1, sent_us: 0 }));
+
+    let mut dst = [0u8; 8];
+    assert_eq!(d.copy_direct(&mut dst, 4, 1, 2, false, None).unwrap(), Rect::new(0, 0, 1, 2));
+    assert_eq!(&dst[..4], &[0x31; 4]);
+    assert_eq!(&dst[4..], &[0x72; 4]);
+}
+
+
+#[test]
+fn test_direct_chunked_ram_rejects_out_of_order_batch() {
+    const PAGE: usize = 4096;
+    let first = memfd("test-ram-out-of-order-0", PAGE).unwrap();
+    let table_fd = memfd("test-table-out-of-order", SLOTS * SLOT).unwrap();
+    let (host, helper) = sys::seqpacket_pair().unwrap();
+    Message::new(Kind::Memory, (PAGE * 2) as u32, 0, SLOTS as u32, SLOT as u32)
+        .send(host.as_fd(), &[table_fd.as_fd()], 0).unwrap();
+    Message::new(Kind::MemoryChunks, 1, 1, PAGE as u32, 0)
+        .send(host.as_fd(), &[first.as_fd()], 0).unwrap();
+    let mut d = Direct::new();
+    let mut damage = Rect::EMPTY;
+    assert!(drain_direct(helper.as_fd(), W, H, &mut damage, Some(&mut d)));
+    assert!(!d.is_mapped());
+    assert_eq!(d.ram_size(), 0); // an incomplete or out-of-order map is discarded, never advertised
 }

@@ -38,6 +38,46 @@ pub struct MediaPool {
     pub bytes: u64,
 }
 
+/// Split the media-pool range across the A55's 4 MiB system-heap DMA-BUFs. Offsets are relative to fd_phys,
+/// the beginning of the chunked file including HEAD_ROOM, not the guest RAM's base address.
+fn media_pool_dma_segments_with(
+    pool: MediaPool,
+    memory: crate::mem::Mem,
+    mut chunk_fd: impl FnMut(u32) -> i32,
+) -> Option<Vec<oneencoder::backend_helper::PoolFdSegment>> {
+    if !memory.heap || memory.chunks == 0 || pool.bytes == 0 { return None; }
+    let file_offset = pool.pa.checked_sub(memory.fd_phys)?;
+    let file_end = file_offset.checked_add(pool.bytes)?;
+    let file_len = memory.head.checked_add(memory.size)?;
+    if file_offset < memory.head || file_end > file_len { return None; }
+    let page = xh_core::sys::page_size();
+    if page == 0 { return None; }
+    let mut cursor = file_offset;
+    let mut remaining = pool.bytes;
+    let mut segments = Vec::new();
+    while remaining != 0 {
+        let index = u32::try_from(cursor / crate::mem::RAM_CHUNK).ok()?;
+        if index >= memory.chunks { return None; }
+        let within = cursor % crate::mem::RAM_CHUNK;
+        let chunk_bytes = crate::mem::chunk_len(file_len, index);
+        let available = chunk_bytes.checked_sub(within)?;
+        let bytes = remaining.min(available);
+        let fd = chunk_fd(index);
+        if fd < 0 || bytes == 0 || within % page != 0 || bytes % page != 0 { return None; }
+        segments.push(oneencoder::backend_helper::PoolFdSegment { fd, offset: within, size: bytes });
+        cursor = cursor.checked_add(bytes)?;
+        remaining -= bytes;
+    }
+    Some(segments)
+}
+
+fn media_pool_dma_segments(
+    pool: MediaPool,
+    memory: crate::mem::Mem,
+) -> Option<Vec<oneencoder::backend_helper::PoolFdSegment>> {
+    media_pool_dma_segments_with(pool, memory, crate::mem::chunk_fd)
+}
+
 // ---- CPU placement (the hooks cpu.rs calls: plain fns, so the plan is the process's) -----------------------------
 
 /// The CPU plan as made: the thermal steps narrow `plan` within `base`.
@@ -1337,15 +1377,17 @@ impl Bridges {
                 Some(helper) => {
                     onebridges::hw::select(Bridge::Encoder, Backend::Unset);
                     let helper = oneencoder::backend_helper::HelperBackend::new(&helper);
-                    // the decoder's pictures go straight into the pool: the helper maps it from the RAM's memfd
+                    // The helper maps one contiguous virtual pool. Ordinary RAM uses one memfd; ram-heap=1 sends
+                    // one descriptor for each 4 MiB DMA-BUF slice touched by the pool (Galaxy A55).
                     let m = crate::mem::state();
                     if m.chunks != 0 {
-                        // ram-heap: the pool spans several of the RAM's dma-bufs, and the helper maps one file from an
-                        // offset (mem.rs): no direct pool with the heap RAM.
-                        logi!(
-                            "encoder: the pool is not handed to the helper: the guest's RAM is {} dma-bufs (ram-heap=1)",
-                            m.chunks
-                        );
+                        match media_pool_dma_segments(pool, m) {
+                            Some(segments) => {
+                                logi!("encoder: handing {} MiB media pool to helper in {} DMA-BUF segments", pool.bytes >> 20, segments.len());
+                                helper.set_pool_segments(segments, pool.bytes);
+                            }
+                            None => loge!("encoder: could not split the media pool across {} DMA-BUF chunks", m.chunks),
+                        }
                     } else if m.fd >= 0 && pool.pa >= m.fd_phys {
                         helper.set_pool(m.fd, pool.pa - m.fd_phys, pool.bytes);
                     }
@@ -1742,6 +1784,59 @@ mod uplink_tests {
         let clat = parse_ipv4("30: v4-rmnet_data1    inet 192.0.0.4/32 scope global v4-rmnet_data1\n");
         assert_eq!(mobile_instead_of_wifi(&clat).as_deref(), Some("v4-rmnet_data1"));
         assert_eq!(mobile_instead_of_wifi(&[]), None);
+    }
+}
+
+#[cfg(test)]
+mod media_pool_dma_tests {
+    use super::{media_pool_dma_segments_with, MediaPool};
+    use crate::mem::{Mem, HEAD_ROOM, RAM_CHUNK};
+
+    fn memory(size: u64, chunks: u32) -> Mem {
+        Mem {
+            fd: -1,
+            host: std::ptr::null_mut(),
+            phys: 0x8000_0000,
+            size,
+            io_host: std::ptr::null_mut(),
+            io_phys: 0,
+            io_size: 0,
+            kva: 0,
+            kva_size: 0,
+            fd_phys: 0x7fe0_0000,
+            head: HEAD_ROOM,
+            huge: false,
+            heap: true,
+            chunks,
+        }
+    }
+
+    #[test]
+    fn media_pool_crosses_dma_heap_chunk_boundary_without_gaps() {
+        let page = xh_core::sys::page_size();
+        let mem = memory(2 * RAM_CHUNK, 3);
+        // The file offset begins one page before the first 4 MiB chunk ends. HEAD_ROOM is already part of it.
+        let file_offset = RAM_CHUNK - page;
+        let pool = MediaPool { pa: mem.fd_phys + file_offset, bytes: 2 * page };
+        let segments = media_pool_dma_segments_with(pool, mem, |index| 100 + index as i32).expect("two chunks");
+        assert_eq!(segments.len(), 2);
+        assert_eq!(segments[0].fd, 100);
+        assert_eq!(segments[0].offset, RAM_CHUNK - page);
+        assert_eq!(segments[0].size, page);
+        assert_eq!(segments[1].fd, 101);
+        assert_eq!(segments[1].offset, 0);
+        assert_eq!(segments[1].size, page);
+        assert_eq!(segments.iter().map(|s| s.size).sum::<u64>(), pool.bytes);
+    }
+
+    #[test]
+    fn media_pool_rejects_unaligned_or_out_of_ram_ranges() {
+        let page = xh_core::sys::page_size();
+        let mem = memory(2 * RAM_CHUNK, 3);
+        let unaligned = MediaPool { pa: mem.fd_phys + HEAD_ROOM + 1, bytes: page };
+        assert!(media_pool_dma_segments_with(unaligned, mem, |_| 100).is_none());
+        let outside = MediaPool { pa: mem.fd_phys + HEAD_ROOM + mem.size, bytes: page };
+        assert!(media_pool_dma_segments_with(outside, mem, |_| 100).is_none());
     }
 }
 

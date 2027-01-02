@@ -3,9 +3,12 @@
 //!   hello  { "XHD1", width, height, stride, format } + the frame memfd (SCM_RIGHTS)
 //!   flush  { "XHDF", x, y, w, h }
 //! and from the helper, straight after connecting (xnuhost waits for it before it sizes the frame in a session):
-//!   panel  { "XHDP", width, height, hz, flags }      flags bit 0 (PANEL_DIRECT): frames may come as "frame" below
+//!   panel  { "XHDP", width, height, hz, flags }      bit 0 accepts direct frames; bit 1 (PANEL_CHUNKED_RAM) says
+//!          the helper accepts a chunked XHDM table plus XHDC DMA-BUF batches
 //! Direct frames (runtime/xnuhost/src/display.rs): the helper copies the guest's scanout from guest RAM itself.
-//!   memory { "XHDM", RAM bytes low, high, slots, slot bytes } + the RAM memfd and the table memfd (SCM_RIGHTS)
+//!   memory { "XHDM", RAM bytes low, high, slots, slot bytes } + RAM memfd and table memfd
+//!          (or, for chunked RAM, the table memfd only)
+//!   chunks { "XHDC", first chunk, count, chunk bytes, 0 } + up to four DMA-BUFs (SCM_RIGHTS)
 //!   frame  { "XHDS", slot, seq low, seq high, sent } described by that slot of the table ([`Slot`], then segments);
 //!          sent: the low 32 bits of xnuhost's CLOCK_MONOTONIC in us when it sent this (0 from an xnuhost before
 //!          2026-11-22)
@@ -31,6 +34,7 @@ pub enum Kind {
     Flush,
     Panel,
     Memory,
+    MemoryChunks,
     Frame,
     Done,
     Options,
@@ -43,6 +47,7 @@ impl Kind {
             Kind::Flush => *b"XHDF",
             Kind::Panel => *b"XHDP",
             Kind::Memory => *b"XHDM",
+            Kind::MemoryChunks => *b"XHDC",
             Kind::Frame => *b"XHDS",
             Kind::Done => *b"XHDA",
             Kind::Options => *b"XHDO",
@@ -50,7 +55,7 @@ impl Kind {
     }
 
     pub fn from_magic(magic: [u8; 4]) -> Option<Kind> {
-        [Kind::Hello, Kind::Flush, Kind::Panel, Kind::Memory, Kind::Frame, Kind::Done, Kind::Options]
+        [Kind::Hello, Kind::Flush, Kind::Panel, Kind::Memory, Kind::MemoryChunks, Kind::Frame, Kind::Done, Kind::Options]
             .into_iter()
             .find(|k| k.magic() == magic)
     }
@@ -58,6 +63,8 @@ impl Kind {
 
 /// The panel report's flag: direct frames are welcome.
 pub const PANEL_DIRECT: u32 = 1;
+/// The helper can map chunked guest RAM from a table descriptor plus XHDC DMA-BUF batches.
+pub const PANEL_CHUNKED_RAM: u32 = 2;
 /// The done's flags: the last frame could not be copied (xnuhost copies the next ones itself).
 pub const DONE_FAILED: u32 = 1;
 /// The frame was what the layer showed: nothing was posted.
@@ -304,8 +311,18 @@ pub fn drain_direct(
             }
         };
         let m = if got.length == Message::BYTES { Message::parse(&packet) } else { None };
-        if let (Some(m), Some(d)) = (m.filter(|m| m.is(Kind::Memory)), direct.as_deref_mut()) {
-            d.take_memory(&m, got.fds); // the kept ones it owns; the rest are closed here
+        if let Some(d) = direct.as_deref_mut() {
+            match m {
+                Some(m) if m.is(Kind::Memory) => {
+                    if got.truncated { d.take_memory(&m, Vec::new()); }
+                    else { d.take_memory(&m, got.fds); } // the descriptors it owns; the rest are closed here
+                }
+                Some(m) if m.is(Kind::MemoryChunks) => {
+                    if got.truncated { d.take_memory_chunks(&m, Vec::new()); }
+                    else { d.take_memory_chunks(&m, got.fds); }
+                }
+                _ => {}
+            }
         }
         if got.length == 0 {
             eprintln!("oneios-display: xnuhost closed the socket");

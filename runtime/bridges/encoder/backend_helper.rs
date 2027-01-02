@@ -27,8 +27,8 @@
 //! [`Backend::refusal_note`] names the missing ones for the refusal line.
 //!
 //! The decoder (2026-11-24) is the same helper's: [`HelperBackend`] is a [`DecodeBackend`] too. Right after the HELLO
-//! the device sends the media pool (ENC_MSG_POOL, the RAM's memfd by SCM_RIGHTS, [`HelperBackend::set_pool`]): the
-//! helper writes the decoded pictures straight into the guest's CAPTURE buffers there, and says each one
+//! the device sends the media pool (ENC_MSG_POOL, one SCM_RIGHTS descriptor per segment, [`HelperBackend::set_pool_segments`]):
+//! the helper maps the segments contiguously and writes decoded pictures straight into the guest's CAPTURE buffers there.
 //! (DEC_MSG_FRAME), which the receive thread hands to the session's [`DecodeSink`]; the frames go over the socket
 //! (they are small).
 use crate::backend::{Backend, Coding, EncoderConfig, Polled, Refusal, Session, Wakeup};
@@ -37,7 +37,7 @@ use crate::link::*;
 use crate::pod::Pod;
 use onecamera::spawn::{reap_nowait, spawn_with_fd3};
 use std::collections::VecDeque;
-use std::io::Read;
+use std::io::{Read, Write};
 use std::net::Shutdown;
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd, RawFd};
 use std::os::unix::net::UnixStream;
@@ -82,14 +82,13 @@ struct Slot {
     wake: Option<Wakeup>,
 }
 
-/// The media pool as the helper maps it: the RAM's memfd (xnuhost's, open for the process's life), the pool's offset
-/// in it and its size.
-#[derive(Clone, Copy, Debug)]
-pub struct PoolFd {
-    pub fd: RawFd,
-    pub offset: u64,
-    pub size: u64,
-}
+/// One media-pool slice backed by a file descriptor that remains open for the host process's life.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PoolFdSegment { pub fd: RawFd, pub offset: u64, pub size: u64 }
+
+/// A logical contiguous pool assembled from one memfd or several DMA-BUF chunks.
+#[derive(Clone, Debug)]
+pub struct PoolFd { pub segments: Vec<PoolFdSegment>, pub size: u64 }
 
 #[derive(Default)]
 struct State {
@@ -211,19 +210,39 @@ impl Shared {
         }
     }
 
-    /// ENC_MSG_POOL: the pool's memfd as SCM_RIGHTS on the header (one sendmsg of the 32 bytes), its offset and size.
+    /// ENC_MSG_POOL: a descriptor table and its SCM_RIGHTS descriptors are sent immediately after HELLO.
     fn send_pool(&self, to: &UnixStream) -> Result<(), i32> {
-        let pool = *lock(&self.pool);
-        let (offset, size) = pool.map_or((0, 0), |p| (p.offset, p.size));
-        let m = EncMsg { pts: offset as i64, a: size as u32, b: (size >> 32) as u32, ..EncMsg::new(ENC_MSG_POOL, 0) };
-        // SAFETY: xnuhost's RAM memfd, open for the process's life (set_pool's promise).
-        let fds: Vec<BorrowedFd<'_>> = pool.map(|p| unsafe { BorrowedFd::borrow_raw(p.fd) }).into_iter().collect();
+        let pool = lock(&self.pool).clone();
+        let (size, segments) = pool.map_or_else(|| (0, Vec::new()), |p| (p.size, p.segments));
+        if segments.len() > MAX_POOL_SEGMENTS || size > MAX_POOL_BYTES || (size == 0) != segments.is_empty() {
+            return Err(libc::EINVAL);
+        }
+        let page = xh_core::sys::page_size();
+        if page == 0 { return Err(libc::EINVAL); }
+        let mut payload = Vec::with_capacity(segments.len() * PoolSegment::LEN);
+        let mut fds: Vec<BorrowedFd<'_>> = Vec::with_capacity(segments.len());
+        let mut logical = 0u64;
+        for segment in &segments {
+            if segment.fd < 0 || segment.size == 0 || segment.offset % page != 0 || segment.size % page != 0 {
+                return Err(libc::EINVAL);
+            }
+            segment.offset.checked_add(segment.size).ok_or(libc::EOVERFLOW)?;
+            let next = logical.checked_add(segment.size).ok_or(libc::EOVERFLOW)?;
+            payload.extend_from_slice(&PoolSegment { fd_offset: segment.offset, pool_offset: logical, bytes: segment.size }.encode());
+            // SAFETY: xnuhost owns each RAM descriptor for the helper's lifetime.
+            fds.push(unsafe { BorrowedFd::borrow_raw(segment.fd) });
+            logical = next;
+        }
+        if logical != size || payload.len() > u32::MAX as usize { return Err(libc::EINVAL); }
+        let mut m = EncMsg { a: size as u32, b: (size >> 32) as u32, c: segments.len() as u32, ..EncMsg::new(ENC_MSG_POOL, 0) };
+        m.len = payload.len() as u32;
         let header = m.as_bytes();
         match xh_core::fd::send_with_fds(to.as_fd(), &[std::io::IoSlice::new(header)], &fds, libc::MSG_NOSIGNAL) {
-            Ok(n) if n == header.len() => Ok(()),
-            Ok(_) => Err(libc::EIO),
-            Err(e) => Err(errno(&e)),
+            Ok(n) if n == header.len() => {}
+            Ok(_) => return Err(libc::EIO),
+            Err(e) => return Err(errno(&e)),
         }
+        to.write_all(&payload).map_err(|e| errno(&e))
     }
 
     /// The receive loop: open replies, coded buffers and EOS from the helper; a decoder's results to its sink.
@@ -476,11 +495,14 @@ impl HelperBackend {
         self.shared.stop();
     }
 
-    /// The media pool the helper's decoders write into (2026-11-24): `fd` the RAM's memfd, the pool `size` bytes at
-    /// `offset` in it. Each helper started from now on gets it. The descriptor must stay open for the process's life
-    /// (xnuhost's RAM memfd does).
+    /// The media pool backed by one memfd. Kept for ordinary hosted RAM and tests.
     pub fn set_pool(&self, fd: RawFd, offset: u64, size: u64) {
-        *lock(&self.shared.pool) = Some(PoolFd { fd, offset, size });
+        self.set_pool_segments(vec![PoolFdSegment { fd, offset, size }], size);
+    }
+
+    /// The logical media pool as contiguous slices of one or more DMA-BUFs. Descriptors stay owned by xnuhost.
+    pub fn set_pool_segments(&self, segments: Vec<PoolFdSegment>, size: u64) {
+        *lock(&self.shared.pool) = Some(PoolFd { segments, size });
     }
 
     /// An OPEN or DEC_OPEN (`open`, its session filled in here) of a new session, and its reply (OPEN_MS at most; a
@@ -735,5 +757,59 @@ impl Drop for HelperSession {
         if let Some(s) = self.shared.lock().slot_of(self.id) {
             *s = Slot::default();
         }
+    }
+}
+
+
+#[cfg(test)]
+mod pool_wire_tests {
+    use super::*;
+    use crate::link::{EncMsg, PoolSegment, ENC_MSG_POOL, MAX_POOL_SEGMENTS};
+    use std::io::Read;
+    use std::os::fd::AsFd;
+
+    #[test]
+    fn sends_segment_table_and_matching_dma_buf_descriptors() {
+        let page = xh_core::sys::page_size();
+        let first = xh_core::fd::memfd(c"oneios-pool-first", 0).expect("first memfd");
+        let second = xh_core::fd::memfd(c"oneios-pool-second", 0).expect("second memfd");
+        let backend = HelperBackend::new("unused-helper-for-wire-test");
+        backend.set_pool_segments(
+            vec![
+                PoolFdSegment { fd: first.as_raw_fd(), offset: 0, size: page },
+                PoolFdSegment { fd: second.as_raw_fd(), offset: 0, size: page },
+            ],
+            page * 2,
+        );
+
+        let (sender, receiver) = UnixStream::pair().expect("socket pair");
+        backend.shared.send_pool(&sender).expect("send segmented pool");
+
+        let mut header = EncMsg::default();
+        let got = xh_core::fd::recv_with_fds(
+            receiver.as_fd(),
+            header.as_bytes_mut(),
+            MAX_POOL_SEGMENTS,
+            libc::MSG_WAITALL,
+        )
+        .expect("receive segmented pool");
+        assert!(!got.truncated);
+        assert_eq!(got.length, std::mem::size_of::<EncMsg>());
+        assert_eq!(header.type_, ENC_MSG_POOL);
+        assert_eq!(u64::from(header.a) | (u64::from(header.b) << 32), page * 2);
+        assert_eq!(header.c, 2);
+        assert_eq!(header.len as usize, 2 * PoolSegment::LEN);
+        assert_eq!(got.fds.len(), 2);
+
+        let mut payload = vec![0u8; header.len as usize];
+        (&receiver).read_exact(&mut payload).expect("read segment table");
+        assert_eq!(
+            PoolSegment::decode(&payload[..PoolSegment::LEN]),
+            Some(PoolSegment { fd_offset: 0, pool_offset: 0, bytes: page }),
+        );
+        assert_eq!(
+            PoolSegment::decode(&payload[PoolSegment::LEN..]),
+            Some(PoolSegment { fd_offset: 0, pool_offset: page, bytes: page }),
+        );
     }
 }

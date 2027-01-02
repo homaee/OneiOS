@@ -883,8 +883,14 @@ static TABLE: [HostDevice; 27] = [
     // /dev/dma_heap/system instead, which have the op (4 MiB: measured 2026-12-08, a late chunk's page map 5.2 us
     // against 11.4 us at 16 MiB).
     // Haptics: sec_vibrator_inputff is an evdev force-feedback device [F], so the default evdev search stays and the
-    // A56's treble haptics is not set. Touch, battery and thermal node names [U]: samsung stays. ARMv8.2 with no PAC
-    // [F] (cpuinfo has no paca/pacg), so non-pac-emu=auto turns on.
+    // A56's Treble haptics is not set. Battery and thermal use generic Treble AIDL/sysfs readers, with the Samsung
+    // paths retained as fallback; their live A55 values still need a device boot. Wi-Fi/BT, audio and camera keep the
+    // existing auto-discovery paths. encoder=auto offers MediaCodec encode to VideoToolbox. The helper now maps
+    // the media pool across ram-heap=1 DMA-BUF chunks, so decoder=auto can use the same zero-copy pool on A55.
+    // Codec discovery and actual hardware decode/encode output remain unverified until a phone session; failed opens
+    // are refused by VideoToolbox rather than represented as working hardware. Touch, backlight and haptics use
+    // the measured Samsung paths.
+    // ARMv8.2 with no PAC [F] (cpuinfo has no paca/pacg), so non-pac-emu=auto turns on.
     HostDevice {
         name: "galaxy-a55",
         label: "Galaxy A55 (SM-A556, Exynos 1480)",
@@ -899,10 +905,17 @@ static TABLE: [HostDevice; 27] = [
             "height=1560",
             "scale=2",
             "hz=60",
+            "cpu-ui-hold-ms=100",
             "return-graceful-ms=4000",
             "astc=0",
             "ios16-serial=ONEIOS16A55",
+            "hw-backend-display=treble",
             "ram-heap=1",
+            "encoder=auto",
+            "decoder=auto",
+            "hw-backend-battery=treble",
+            "hw-backend-thermal=treble",
+            "hw-backend-fallback=1",
         ],
         env: NONE,
         takeover: false,
@@ -1784,6 +1797,28 @@ mod tests {
             soc_model: soc.to_owned(),
             props: true,
             ..Default::default()
+        }
+    }
+
+    #[test]
+    fn galaxy_a55_selects_xclipse_chunked_memory_and_media_defaults() {
+        let (row, why) = host_match(&facts("SM-A556E", "a55x", "s5e8845", "s5e8845"))
+            .expect("Galaxy A55's model, codename, platform and SoC must match");
+        assert_eq!(row.name, "galaxy-a55");
+        assert_eq!(why, "ro.product.model=SM-A556E");
+        assert!(!row.takeover);
+        for setting in [
+            "gpu=auto",
+            "width=720",
+            "height=1560",
+            "scale=2",
+            "hz=60",
+            "hw-backend-display=treble",
+            "ram-heap=1",
+            "encoder=auto",
+            "decoder=auto",
+        ] {
+            assert!(row.config.contains(&setting), "Galaxy A55 is missing {setting}");
         }
     }
 
